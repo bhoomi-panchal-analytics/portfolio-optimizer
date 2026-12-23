@@ -1,0 +1,22 @@
+# Copy .env.example to .env and set the three passwords (letters and digits only), then: docker compose up -d
+x-app: &app
+  build: .
+  environment:
+    QE_APP_DSN: postgresql://qe_app:${QE_APP_PASSWORD:?}@db/qe
+    QE_WORKER_DSN: postgresql://qe_worker:${QE_WORKER_PASSWORD:?}@db/qe
+  depends_on: {db: {condition: service_healthy}}
+  restart: unless-stopped
+services:
+  db:
+    image: postgres:16
+    environment: {POSTGRES_DB: qe, POSTGRES_PASSWORD: "${QE_OWNER_PASSWORD:?}", QE_APP_PASSWORD: "${QE_APP_PASSWORD:?}", QE_WORKER_PASSWORD: "${QE_WORKER_PASSWORD:?}"}
+    volumes: ["data:/var/lib/postgresql/data", "./db/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro", "./db/roles.sh:/docker-entrypoint-initdb.d/002_roles.sh:ro"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "qe"], interval: 3s, retries: 30}
+  api: {<<: *app, ports: ["127.0.0.1:8000:8000"]}
+  worker: {<<: *app, command: python -m app.worker}
+  feeds: {<<: *app, command: python -m app.feeds}
+  admin:
+    <<: *app
+    profiles: [admin]
+    environment: {QE_OWNER_DSN: "postgresql://postgres:${QE_OWNER_PASSWORD:?}@db/qe"}
+volumes: {data: {}}
