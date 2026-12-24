@@ -1,46 +1,51 @@
 import { api } from "./api.ts";
-import { login, loginPage, logout, signedIn } from "./auth.ts";
+import { login, logout, reset, session, signup } from "./auth.ts";
 import { pollNext } from "./feeds.ts";
 import { HttpError, secure } from "./http.ts";
+
+const redirect = (location: string) =>
+	new Response(null, { status: 303, headers: { location, "cache-control": "no-store" } });
+const DOORS = new Set(["/login", "/signup", "/forgot"]);
 
 async function handle(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
 	const read = request.method === "GET" || request.method === "HEAD";
-	const isApi = url.pathname.startsWith("/v1/");
 	try {
 		const origin = request.headers.get("origin");
 		if (!read && origin !== null && origin !== url.origin) {
 			throw new HttpError(403, "Requests from other sites are not allowed.");
 		}
-		if (url.pathname === "/v1/health") {
-			return Response.json({ ok: true });
+		switch (`${request.method} ${url.pathname}`) {
+			case "GET /v1/health":
+				return Response.json({ ok: true });
+			case "POST /v1/auth/signup":
+				return await signup(request, env);
+			case "POST /v1/auth/login":
+				return await login(request, env);
+			case "POST /v1/auth/reset":
+				return await reset(request, env);
+			case "POST /v1/auth/logout":
+				return await logout(env, await session(request, env));
+			default:
 		}
-		if (url.pathname === "/login" && request.method === "POST") {
-			return await login(request, env);
-		}
-		if (!(await signedIn(request, env))) {
-			if (isApi) {
+		if (url.pathname.startsWith("/v1/")) {
+			const s = await session(request, env);
+			if (!s) {
 				throw new HttpError(401, "Sign in first.");
 			}
-			if (url.pathname === "/login") {
-				return loginPage();
-			}
-			return new Response(null, {
-				status: 303,
-				headers: { location: "/login", "cache-control": "no-store" },
-			});
-		}
-		if (url.pathname === "/login") {
-			return new Response(null, { status: 303, headers: { location: "/" } });
-		}
-		if (url.pathname === "/logout" && request.method === "POST") {
-			return logout();
-		}
-		if (isApi) {
-			return await api(request, url, env);
+			return await api(request, url, env, s);
 		}
 		if (!read) {
 			throw new HttpError(405, "Not allowed here.");
+		}
+		// Page files are the same for everyone and hold nothing personal. Everything personal comes from /v1.
+		if (DOORS.has(url.pathname)) {
+			return (await session(request, env))
+				? redirect("/")
+				: await env.ASSETS.fetch(new Request(new URL("/login", url), request));
+		}
+		if (["/", "/index.html"].includes(url.pathname) && !(await session(request, env))) {
+			return redirect("/login");
 		}
 		return await env.ASSETS.fetch(request);
 	} catch (error) {

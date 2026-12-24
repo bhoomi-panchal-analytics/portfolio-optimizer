@@ -1,114 +1,374 @@
-import { HttpError, readText } from "./http.ts";
+import { HttpError, isObject, parse, readJson } from "./http.ts";
+import type { JsonObject } from "./http.ts";
 
 const COOKIE = "__Host-session";
+const DAY = 864e5;
 const DAYS = 30;
 const WINDOW = 15 * 60_000;
 const MAX_PER_ADDRESS = 8;
+const MAX_PER_ACCOUNT = 30;
 const encoder = new TextEncoder();
 
-// The password is part of the key, so changing it signs everyone out.
-const signingKey = (env: Env) =>
-	crypto.subtle.importKey(
-		"raw",
-		encoder.encode(`${env.SESSION_KEY}\n${env.SITE_PASSWORD}`),
-		{ name: "HMAC", hash: "SHA-256" },
-		false,
-		["sign", "verify"],
+export type Session = { user_id: string; token_hash: string };
+
+const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+const digest = async (s: string) =>
+	new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(s)));
+const hash = async (s: string) => hex(await digest(s));
+const random = (bytes: number) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
+const same = async (a: string, b: string) =>
+	crypto.subtle.timingSafeEqual(await digest(a), await digest(b));
+
+export async function body(request: Request, limit = 20_000): Promise<JsonObject> {
+	const value = await readJson(request, limit);
+	if (!isObject(value)) {
+		throw new HttpError(422, "Send a JSON object.");
+	}
+	return value;
+}
+
+/** Text from a form, trimmed. */
+export function text(value: unknown, label: string, min: number, max: number): string {
+	const s = typeof value === "string" ? value.trim() : "";
+	if (s.length < min) {
+		throw new HttpError(422, `Fill in ${label}.`);
+	}
+	if (s.length > max) {
+		throw new HttpError(422, `${label} can be up to ${max} characters.`);
+	}
+	return s;
+}
+function email(value: unknown): string {
+	const s = text(value, "your email", 1, 200).toLowerCase();
+	if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) {
+		throw new HttpError(422, "That email address does not look right.");
+	}
+	return s;
+}
+/** The browser sends a key made from the password, never the password. */
+function passwordKey(value: unknown): string {
+	if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+		throw new HttpError(422, "Enter your password.");
+	}
+	return value;
+}
+
+async function newPassword(key: string) {
+	const salt = random(16);
+	return { salt, hash: await hash(`${salt}:${key}`) };
+}
+/** 100 random bits, in letters and digits that are hard to misread. */
+async function newRecovery() {
+	const letters = "ABCDEFGHJKMNPQRSTVWXYZ0123456789";
+	const raw = Array.from(crypto.getRandomValues(new Uint8Array(20)), (x) => letters[x % 32]).join(
+		"",
 	);
+	return { code: raw.replaceAll(/(.{5})(?=.)/g, "$1-"), hash: await hash(raw) };
+}
+const plainCode = (value: unknown) =>
+	(typeof value === "string" ? value : "")
+		.toUpperCase()
+		.replaceAll("O", "0")
+		.replaceAll(/[IL]/g, "1")
+		.replaceAll(/[^0-9A-Z]/g, "");
 
-const hex = (b: ArrayBuffer) =>
-	Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
-const digest = (s: string) => crypto.subtle.digest("SHA-256", encoder.encode(s));
+/** Slows guessing, by network address and by account. */
+async function guard(request: Request, env: Env, account?: string) {
+	const now = Date.now();
+	const names = [
+		`ip:${request.headers.get("cf-connecting-ip") ?? "local"}`,
+		...(account ? [`account:${account}`] : []),
+	];
+	const keys = await Promise.all(names.map(async (n) => hash(`${env.SESSION_KEY}:${n}`)));
+	const counts = await env.DB.batch<{ n: number }>(
+		keys.map((k) =>
+			env.DB.prepare("SELECT count(*) AS n FROM login_failure WHERE ip_hash = ? AND at > ?").bind(
+				k,
+				now - WINDOW,
+			),
+		),
+	);
+	if (
+		(counts[0]?.results[0]?.n ?? 0) >= MAX_PER_ADDRESS ||
+		(counts[1]?.results[0]?.n ?? 0) >= MAX_PER_ACCOUNT
+	) {
+		throw new HttpError(429, "Too many tries. Wait 15 minutes, then try again.");
+	}
+	return async (status: number, message: string): Promise<never> => {
+		await env.DB.batch([
+			...keys.map((k) =>
+				env.DB.prepare("INSERT INTO login_failure (ip_hash, at) VALUES (?, ?)").bind(k, now),
+			),
+			env.DB.prepare("DELETE FROM login_failure WHERE at < ?").bind(now - DAY),
+		]);
+		throw new HttpError(status, message);
+	};
+}
 
-export async function signedIn(request: Request, env: Env): Promise<boolean> {
+function device(request: Request): string {
+	const ua = request.headers.get("user-agent") ?? "";
+	const browser = /Edg\//.test(ua)
+		? "Edge"
+		: /OPR\//.test(ua)
+			? "Opera"
+			: /Firefox\//.test(ua)
+				? "Firefox"
+				: /Chrome\//.test(ua)
+					? "Chrome"
+					: /Safari\//.test(ua)
+						? "Safari"
+						: "Browser";
+	const system = /iPhone/.test(ua)
+		? "iPhone"
+		: /iPad/.test(ua)
+			? "iPad"
+			: /Android/.test(ua)
+				? "Android"
+				: /Windows/.test(ua)
+					? "Windows"
+					: /Mac OS/.test(ua)
+						? "Mac"
+						: /Linux/.test(ua)
+							? "Linux"
+							: "unknown device";
+	return `${browser} on ${system}`;
+}
+
+const cookie = (value: string, age: number) =>
+	`${COOKIE}=${value}; Path=/; Max-Age=${age}; HttpOnly; Secure; SameSite=Lax`;
+
+async function open(
+	request: Request,
+	env: Env,
+	user: string,
+	reply: object,
+	status = 200,
+): Promise<Response> {
+	const token = random(32);
+	const now = Date.now();
+	await env.DB.batch([
+		env.DB.prepare(
+			"INSERT INTO user_session (token_hash, user_id, device, created_at, seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+		).bind(await hash(token), user, device(request), now, now, now + DAYS * DAY),
+		env.DB.prepare("DELETE FROM user_session WHERE expires_at < ?").bind(now),
+	]);
+	return Response.json(reply, {
+		status,
+		headers: { "cache-control": "no-store", "set-cookie": cookie(token, DAYS * 86_400) },
+	});
+}
+
+export async function session(request: Request, env: Env): Promise<Session | null> {
 	const token = request.headers
 		.get("cookie")
 		?.split(/;\s*/)
 		.find((c) => c.startsWith(`${COOKIE}=`))
 		?.slice(COOKIE.length + 1);
-	const match = token && /^(\d{13})\.([0-9a-f]{64})$/.exec(token);
-	if (!match) {
-		return false;
-	}
-	const [, expires = "", signature = ""] = match;
-	if (Number(expires) < Date.now()) {
-		return false;
-	}
-	const bytes = Uint8Array.from(signature.match(/../g) ?? [], (x) => Number.parseInt(x, 16));
-	return crypto.subtle.verify("HMAC", await signingKey(env), bytes, encoder.encode(expires));
-}
-
-export async function login(request: Request, env: Env): Promise<Response> {
-	// An unset password must never mean an open door.
-	if (!env.SITE_PASSWORD || !env.SESSION_KEY) {
-		throw new HttpError(503, "The site password is not set up yet.");
+	if (!token || !/^[0-9a-f]{64}$/.test(token)) {
+		return null;
 	}
 	const now = Date.now();
-	const ip = request.headers.get("cf-connecting-ip") ?? "local";
-	const who = hex(await digest(`${env.SESSION_KEY}:${ip}`));
-	const failures = await env.DB.prepare(
-		"SELECT count(*) AS n FROM login_failure WHERE ip_hash = ? AND at > ?",
+	const row = await env.DB.prepare(
+		"SELECT user_id, token_hash, seen_at FROM user_session WHERE token_hash = ? AND expires_at > ?",
 	)
-		.bind(who, now - WINDOW)
-		.first<number>("n");
-	if ((failures ?? 0) >= MAX_PER_ADDRESS) {
-		return loginPage("Too many tries. Wait 15 minutes, then try again.", 429);
+		.bind(await hash(token), now)
+		.first<Session & { seen_at: number }>();
+	if (!row) {
+		return null;
 	}
+	if (now - row.seen_at > 3_600_000) {
+		await env.DB.prepare("UPDATE user_session SET seen_at = ? WHERE token_hash = ?")
+			.bind(now, row.token_hash)
+			.run();
+	}
+	return { user_id: row.user_id, token_hash: row.token_hash };
+}
 
-	const form = new URLSearchParams(await readText(request.body, 2000));
-	// Compare digests, so the time taken says nothing about the password.
-	const [given, wanted] = await Promise.all([
-		digest((form.get("password") ?? "").trim()),
-		digest(env.SITE_PASSWORD),
-	]);
-	if (!crypto.subtle.timingSafeEqual(given, wanted)) {
-		await env.DB.batch([
-			env.DB.prepare("INSERT INTO login_failure (ip_hash, at) VALUES (?, ?)").bind(who, now),
-			env.DB.prepare("DELETE FROM login_failure WHERE at < ?").bind(now - 864e5),
-		]);
-		return loginPage("That password is not right. Try again.", 401);
+export async function signup(request: Request, env: Env): Promise<Response> {
+	// A missing invite code must never mean open registration.
+	if (!env.SITE_PASSWORD || !env.SESSION_KEY) {
+		throw new HttpError(503, "Sign-up is not set up yet.");
 	}
-	const expires = String(now + DAYS * 864e5);
-	const signature = hex(
-		await crypto.subtle.sign("HMAC", await signingKey(env), encoder.encode(expires)),
-	);
+	const b = await body(request);
+	const name = text(b.name, "your name", 1, 80);
+	const mail = email(b.email);
+	const key = passwordKey(b.key);
+	const fail = await guard(request, env);
+	if (!(await same(text(b.code, "the invite code", 1, 200), env.SITE_PASSWORD))) {
+		return fail(403, "That invite code is not right.");
+	}
+	const [password, recovery] = await Promise.all([newPassword(key), newRecovery()]);
+	const id = await env.DB.prepare(
+		"INSERT INTO app_user (id, email, name, password_salt, password_hash, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id",
+	)
+		.bind(crypto.randomUUID(), mail, name, password.salt, password.hash, recovery.hash, Date.now())
+		.first<string>("id");
+	if (!id) {
+		throw new HttpError(409, "There is already an account with that email. Sign in instead.");
+	}
+	return open(request, env, id, { recovery: recovery.code }, 201);
+}
+
+type Secret = { id: string; password_salt: string; password_hash: string; recovery_hash: string };
+
+export async function login(request: Request, env: Env): Promise<Response> {
+	const b = await body(request);
+	const mail = email(b.email);
+	const key = passwordKey(b.key);
+	const fail = await guard(request, env, mail);
+	const user = await env.DB.prepare(
+		"SELECT id, password_salt, password_hash FROM app_user WHERE email = ?",
+	)
+		.bind(mail)
+		.first<Secret>();
+	const given = await hash(`${user?.password_salt ?? "none"}:${key}`);
+	if (!user || !(await same(given, user.password_hash))) {
+		return fail(401, "That email and password do not match.");
+	}
+	return open(request, env, user.id, { ok: true });
+}
+
+export async function reset(request: Request, env: Env): Promise<Response> {
+	const b = await body(request);
+	const mail = email(b.email);
+	const key = passwordKey(b.key);
+	const fail = await guard(request, env, mail);
+	const user = await env.DB.prepare("SELECT id, recovery_hash FROM app_user WHERE email = ?")
+		.bind(mail)
+		.first<Secret>();
+	if (!user || !(await same(await hash(plainCode(b.recovery)), user.recovery_hash))) {
+		return fail(401, "That email and recovery code do not match.");
+	}
+	const [password, recovery] = await Promise.all([newPassword(key), newRecovery()]);
+	await env.DB.batch([
+		env.DB.prepare(
+			"UPDATE app_user SET password_salt = ?, password_hash = ?, recovery_hash = ? WHERE id = ?",
+		).bind(password.salt, password.hash, recovery.hash, user.id),
+		env.DB.prepare("DELETE FROM user_session WHERE user_id = ?").bind(user.id),
+	]);
+	return open(request, env, user.id, { recovery: recovery.code });
+}
+
+export async function logout(env: Env, s: Session | null): Promise<Response> {
+	if (s) {
+		await env.DB.prepare("DELETE FROM user_session WHERE token_hash = ?").bind(s.token_hash).run();
+	}
 	return new Response(null, {
-		status: 303,
-		headers: {
-			location: "/",
-			"cache-control": "no-store",
-			"set-cookie": `${COOKIE}=${expires}.${signature}; Path=/; Max-Age=${DAYS * 86_400}; HttpOnly; Secure; SameSite=Lax`,
-		},
+		status: 204,
+		headers: { "cache-control": "no-store", "set-cookie": cookie("", 0) },
 	});
 }
 
-export const logout = () =>
-	new Response(null, {
-		status: 303,
-		headers: {
-			location: "/login",
-			"cache-control": "no-store",
-			"set-cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
-		},
-	});
+/** Sensitive changes ask for the password again. */
+async function confirm(request: Request, env: Env, s: Session, b: JsonObject): Promise<void> {
+	const key = passwordKey(b.key);
+	const fail = await guard(request, env, s.user_id);
+	const user = await env.DB.prepare(
+		"SELECT password_salt, password_hash FROM app_user WHERE id = ?",
+	)
+		.bind(s.user_id)
+		.first<Secret>();
+	if (!user || !(await same(await hash(`${user.password_salt}:${key}`), user.password_hash))) {
+		await fail(403, "Your current password is not right.");
+	}
+}
 
-export function loginPage(message = "", status = 200): Response {
-	const page = `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in to QuantEdge</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap">
-<style>
-:root{color-scheme:light dark;--bg:#f5f8fb;--ink:#16202b;--mute:#4d5f72;--slab:#c7d4e1;--line:#7489a0;--hot:#7a2fd6;--hotink:#fff;--bad:#a3262f}
-@media(prefers-color-scheme:dark){:root{--bg:#141c26;--ink:#e8eef5;--mute:#a3b4c6;--slab:#22303f;--line:#7289a1;--hot:#b58cff;--hotink:#170b2b;--bad:#ff9aa0}}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--slab);color:var(--ink);font:17px/1.5 "Hanken Grotesk",system-ui,sans-serif}
-main{width:min(420px,100%);background:var(--bg);padding:36px 32px}
-h1{font-size:34px;line-height:1.1;letter-spacing:-.02em;margin:0 0 8px}p{margin:0 0 24px;color:var(--mute)}
-label{display:block;font-weight:600;margin-bottom:6px}input{width:100%;font:inherit;padding:12px;border:1px solid var(--line);background:transparent;color:inherit}
-button{margin-top:16px;width:100%;font:inherit;font-weight:600;padding:12px;border:0;background:var(--hot);color:var(--hotink);cursor:pointer}
-input:focus-visible,button:focus-visible{outline:3px solid var(--hot);outline-offset:2px}#e{color:var(--bad);font-weight:600;margin:12px 0 0}
-</style></head><body><main><h1>QuantEdge</h1><p>Enter the site password to open your portfolios.</p>
-<form method="post" action="/login"><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required autofocus${message ? ' aria-describedby="e" aria-invalid="true"' : ""}>${message ? `<p id="e" role="alert">${message}</p>` : ""}<button>Sign in</button></form></main></body></html>`;
-	return new Response(page, {
-		status,
-		headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+export async function me(env: Env, s: Session): Promise<Response> {
+	const [user, sessions] = await Promise.all([
+		env.DB.prepare("SELECT email, name, profile, created_at FROM app_user WHERE id = ?")
+			.bind(s.user_id)
+			.first<{ profile: string }>(),
+		env.DB.prepare(
+			"SELECT device, created_at, seen_at, token_hash = ? AS here FROM user_session WHERE user_id = ? AND expires_at > ? ORDER BY here DESC, seen_at DESC LIMIT 50",
+		)
+			.bind(s.token_hash, s.user_id, Date.now())
+			.all(),
+	]);
+	if (!user) {
+		throw new HttpError(401, "Sign in first.");
+	}
+	return Response.json({
+		...user,
+		profile: parse<JsonObject>(user.profile),
+		sessions: sessions.results,
 	});
+}
+
+const PROFILE: Record<string, number> = {
+	city: 80,
+	occupation: 80,
+	birth_year: 4,
+	experience: 40,
+	focus: 80,
+	about: 500,
+};
+
+export async function account(
+	request: Request,
+	env: Env,
+	s: Session,
+	action: string,
+): Promise<Response> {
+	const b = await body(request);
+	switch (`${request.method} ${action}`) {
+		case "PATCH ": {
+			const name = text(b.name, "your name", 1, 80);
+			const given = isObject(b.profile) ? b.profile : {};
+			const profile = Object.fromEntries(
+				Object.entries(PROFILE).map(([k, max]) => [
+					k,
+					text(given[k] ?? "", k.replace("_", " "), 0, max),
+				]),
+			);
+			if (profile.birth_year && !/^(19|20)\d\d$/.test(profile.birth_year)) {
+				throw new HttpError(422, "Enter the birth year as four digits.");
+			}
+			await env.DB.prepare("UPDATE app_user SET name = ?, profile = ? WHERE id = ?")
+				.bind(name, JSON.stringify(profile), s.user_id)
+				.run();
+			return me(env, s);
+		}
+		case "POST credentials": {
+			// The key depends on the email, so an email change always comes with a new key.
+			const mail = email(b.email);
+			const next = passwordKey(b.new_key);
+			await confirm(request, env, s, b);
+			const taken = await env.DB.prepare("SELECT 1 AS n FROM app_user WHERE email = ? AND id <> ?")
+				.bind(mail, s.user_id)
+				.first();
+			if (taken) {
+				throw new HttpError(409, "Another account uses that email.");
+			}
+			const password = await newPassword(next);
+			await env.DB.batch([
+				env.DB.prepare(
+					"UPDATE app_user SET email = ?, password_salt = ?, password_hash = ? WHERE id = ?",
+				).bind(mail, password.salt, password.hash, s.user_id),
+				env.DB.prepare("DELETE FROM user_session WHERE user_id = ? AND token_hash <> ?").bind(
+					s.user_id,
+					s.token_hash,
+				),
+			]);
+			return me(env, s);
+		}
+		case "POST recovery": {
+			await confirm(request, env, s, b);
+			const recovery = await newRecovery();
+			await env.DB.prepare("UPDATE app_user SET recovery_hash = ? WHERE id = ?")
+				.bind(recovery.hash, s.user_id)
+				.run();
+			return Response.json({ recovery: recovery.code });
+		}
+		case "POST signout-others":
+			await env.DB.prepare("DELETE FROM user_session WHERE user_id = ? AND token_hash <> ?")
+				.bind(s.user_id, s.token_hash)
+				.run();
+			return me(env, s);
+		case "POST delete":
+			await confirm(request, env, s, b);
+			await env.DB.prepare("DELETE FROM app_user WHERE id = ?").bind(s.user_id).run();
+			return new Response(null, { status: 204, headers: { "set-cookie": cookie("", 0) } });
+		default:
+			throw new HttpError(404, "No such address.");
+	}
 }
